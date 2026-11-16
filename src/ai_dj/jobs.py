@@ -30,6 +30,7 @@ class JobManager:
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self.jobs: Dict[str, JobStatus] = {}
         self._futures: Dict[str, Future] = {}
+        self._completion_events: Dict[str, threading.Event] = {}
         self._lock = threading.Lock()
 
     def submit_job(self, name: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> str:
@@ -42,14 +43,22 @@ class JobManager:
             progress=0.0,
             created_at=now,
         )
+        done_event = threading.Event()
         with self._lock:
             self.jobs[job_id] = job
+            self._completion_events[job_id] = done_event
 
         def runner():
             job.status = "running"
             self.log(job_id, f"Job '{name}' started.")
             try:
-                res = fn(*args, **kwargs)
+                # Pass job_id keyword argument if accepted by fn
+                import inspect
+                sig = inspect.signature(fn)
+                if "job_id" in sig.parameters:
+                    res = fn(*args, job_id=job_id, **kwargs)
+                else:
+                    res = fn(*args, **kwargs)
                 job.status = "completed"
                 job.progress = 100.0
                 job.result = res if isinstance(res, dict) else {"result": res}
@@ -63,6 +72,8 @@ class JobManager:
                 else:
                     job.error = {"code": "EXECUTION_ERROR", "message": str(e), "recoverable": False}
                 self.log(job_id, f"Job failed: {str(e)}", level="ERROR")
+            finally:
+                done_event.set()
 
         fut = self.executor.submit(runner)
         self._futures[job_id] = fut
@@ -92,8 +103,11 @@ class JobManager:
         with self._lock:
             fut = self._futures.get(job_id)
             job = self.jobs.get(job_id)
+            ev = self._completion_events.get(job_id)
             if not job:
                 raise ResourceNotFoundError("job", job_id)
+            if ev:
+                ev.set()
             if fut and fut.cancel():
                 job.status = "cancelled"
                 job.finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -105,3 +119,18 @@ class JobManager:
                 job.finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 return True
             return False
+
+    def wait_for_job(self, job_id: str, timeout_sec: float = 60.0) -> JobStatus:
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise ResourceNotFoundError("job", job_id, suggested_tool="job_status")
+            ev = self._completion_events.get(job_id)
+
+        if job.status in ("completed", "failed", "cancelled") or ev is None:
+            return job
+
+        # Wait on thread event without polling
+        ev.wait(timeout=max(0.1, float(timeout_sec)))
+        with self._lock:
+            return self.jobs[job_id]

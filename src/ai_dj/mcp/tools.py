@@ -1183,13 +1183,17 @@ def _resolve_multi_audio_inputs(input_val: Any, sess) -> List[Path]:
 def tool_separate_stems(
     audio_path: Any,
     output_dir: Optional[str] = None,
+    stems: Optional[List[str]] = None,
     model_name: str = "htdemucs",
     device: Optional[str] = None,
     format: str = "mp3",
     bit_rate_kbps: int = 320,
     wait: bool = True,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
     sess = get_active_session()
+    # Ensure active project exists so stems are immediately registered
+    proj = sess.require_project()
     resolved_inputs = _resolve_multi_audio_inputs(audio_path, sess)
     if not resolved_inputs:
         raise ValidationError("audio_path", "No valid audio files found to separate.")
@@ -1217,17 +1221,27 @@ def tool_separate_stems(
             out_dir = (safe_audio.parent / f"stems_{safe_audio.stem}").resolve()
 
         if wait:
-            res_paths = sep.separate(safe_audio, out_dir, device=device, format=format, bit_rate_kbps=bit_rate_kbps)
+            res_paths = sep.separate(
+                safe_audio,
+                out_dir,
+                stems=stems,
+                device=device,
+                format=format,
+                bit_rate_kbps=bit_rate_kbps,
+                overwrite=overwrite,
+            )
             stems_dict = {k: str(v) for k, v in res_paths.items()}
-            if sess.current_project:
-                from ai_dj.stems import StemSet
-                s_set = StemSet(
-                    set_id=f"stems_{safe_audio.stem}",
-                    source_file=safe_audio,
-                    model_used=model_name,
-                    stems=res_paths,
-                )
-                sess.current_project.stems[s_set.set_id] = s_set
+            from ai_dj.stems import StemSet, StemTrack
+            stem_tracks = {
+                name: StemTrack(stem_name=name, file_path=p)
+                for name, p in res_paths.items()
+            }
+            s_set = StemSet(
+                set_id=f"stems_{safe_audio.stem}",
+                source_audio_path=safe_audio,
+                stems=stem_tracks,
+            )
+            proj.stems[s_set.set_id] = s_set
 
             warnings = []
             if sep.fallback_occurred:
@@ -1235,6 +1249,8 @@ def tool_separate_stems(
                 warnings.append(
                     f"CUDA Out of Memory on GPU (VRAM occupied by LLMs or other workloads). Automatically shifted to CPU using all {os.cpu_count()} cores at full performance."
                 )
+            if sep.last_device_used == "cache":
+                warnings.append("Reused previously generated stems from cache. Instant return without re-computing.")
 
             return success_response({
                 "status": "completed",
@@ -1243,13 +1259,39 @@ def tool_separate_stems(
                 "format": format,
                 "model_used": model_name,
                 "device_used": sep.last_device_used,
+                "cached": sep.last_device_used == "cache",
                 "fallback_to_cpu": sep.fallback_occurred,
                 "stems_count": len(stems_dict),
+                "registered_stem_set_id": s_set.set_id,
             }, warnings=warnings)
 
         # Run separation as background job
-        def job_fn():
-            return sep.separate(safe_audio, out_dir, device=device, format=format, bit_rate_kbps=bit_rate_kbps)
+        def job_fn(job_id: str):
+            def _cb(progress_pct: float, log_msg: str):
+                sess.job_manager.update_progress(job_id, progress_pct)
+                sess.job_manager.log(job_id, log_msg)
+            paths = sep.separate(
+                safe_audio,
+                out_dir,
+                stems=stems,
+                device=device,
+                format=format,
+                bit_rate_kbps=bit_rate_kbps,
+                progress_callback=_cb,
+                overwrite=overwrite,
+            )
+            from ai_dj.stems import StemSet, StemTrack
+            stem_tracks = {
+                name: StemTrack(stem_name=name, file_path=p)
+                for name, p in paths.items()
+            }
+            s_set = StemSet(
+                set_id=f"stems_{safe_audio.stem}",
+                source_audio_path=safe_audio,
+                stems=stem_tracks,
+            )
+            proj.stems[s_set.set_id] = s_set
+            return {k: str(v) for k, v in paths.items()}
 
         job_id = sess.job_manager.submit_job(f"Stem Separation: {safe_audio.name}", job_fn)
         return job_response(job_id)
@@ -1258,22 +1300,48 @@ def tool_separate_stems(
     base_out = Path(output_dir).expanduser().resolve() if output_dir else None
     batch_results = []
     warnings = []
+    import gc
+    import torch
     for safe_audio in resolved_inputs:
         if base_out:
             file_out_dir = base_out / f"stems_{safe_audio.stem}"
         else:
             file_out_dir = safe_audio.parent / f"stems_{safe_audio.stem}"
 
-        res_paths = sep.separate(safe_audio, file_out_dir, device=device, format=format, bit_rate_kbps=bit_rate_kbps)
+        res_paths = sep.separate(
+            safe_audio,
+            file_out_dir,
+            stems=stems,
+            device=device,
+            format=format,
+            bit_rate_kbps=bit_rate_kbps,
+            overwrite=overwrite,
+        )
         stems_dict = {k: str(v) for k, v in res_paths.items()}
+        from ai_dj.stems import StemSet, StemTrack
+        stem_tracks = {
+            name: StemTrack(stem_name=name, file_path=p)
+            for name, p in res_paths.items()
+        }
+        s_set = StemSet(
+            set_id=f"stems_{safe_audio.stem}",
+            source_audio_path=safe_audio,
+            stems=stem_tracks,
+        )
+        proj.stems[s_set.set_id] = s_set
         batch_results.append({
             "audio_file": str(safe_audio),
             "output_directory": str(file_out_dir),
             "stems": stems_dict,
+            "stem_set_id": s_set.set_id,
         })
         if sep.fallback_occurred and "CUDA Out of Memory" not in " ".join(warnings):
             import os
             warnings.append(f"CUDA Out of Memory on GPU. Processed on CPU using all {os.cpu_count()} cores.")
+        # Free batch GPU memory cache between files to prevent fragmentation
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            gc.collect()
 
     return success_response({
         "status": "completed",
@@ -2478,6 +2546,17 @@ def tool_job_status(job_id: str) -> Dict[str, Any]:
 
 
 @handle_tool_errors
+def tool_job_wait(job_id: str, timeout_sec: float = 60.0) -> Dict[str, Any]:
+    """Long-polling wait: Blocks inside backend until job finishes or timeout_sec elapses.
+
+    Prevents LLM from busy-polling job_status repeatedly and wasting computation/tokens.
+    """
+    sess = get_active_session()
+    job = sess.job_manager.wait_for_job(job_id, timeout_sec=min(1800.0, max(0.5, float(timeout_sec))))
+    return success_response(job.model_dump())
+
+
+@handle_tool_errors
 def tool_job_cancel(job_id: str) -> Dict[str, Any]:
     sess = get_active_session()
     cancelled = sess.job_manager.cancel_job(job_id)
@@ -2695,6 +2774,7 @@ TOOL_REGISTRY = {
     "timeline_set_tempo": tool_timeline_set_tempo,
     "timeline_get_tempo": tool_timeline_get_tempo,
     "job_status": tool_job_status,
+    "job_wait": tool_job_wait,
     "job_cancel": tool_job_cancel,
     "job_result": tool_job_result,
     "job_logs": tool_job_logs,

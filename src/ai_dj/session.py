@@ -95,12 +95,14 @@ class Session:
 
     def require_project(self) -> Project:
         if self.current_project is None:
-            raise PrerequisiteError(
-                code="NO_ACTIVE_PROJECT",
-                message="No project is currently open in the session.",
-                required_action="project_create",
-                suggested_tool="project_create",
-                suggested_arguments={"project_id": "proj_1", "name": "New Project"},
+            # Auto-initialize a default project if none exists so operations never crash or force re-work
+            default_name = "Live_DJ_Set"
+            default_id = f"proj_{uuid.uuid4().hex[:8]}"
+            self.current_project = Project.create_new(
+                project_id=default_id,
+                name=default_name,
+                sample_rate=self.config.sample_rate,
+                num_decks=4,
             )
         return self.current_project
 

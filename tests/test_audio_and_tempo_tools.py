@@ -205,7 +205,7 @@ def test_deck_sync_smart_half_double_time(test_audio_file):
 
 
 def test_stem_separation_job_submission(tmp_path, test_audio_file):
-    from ai_dj.mcp.tools import tool_separate_stems
+    from ai_dj.mcp.tools import tool_separate_stems, tool_job_wait
     res = tool_separate_stems(
         audio_path=str(test_audio_file),
         output_dir=str(tmp_path / "stems_test"),
@@ -214,6 +214,13 @@ def test_stem_separation_job_submission(tmp_path, test_audio_file):
     assert res["success"]
     assert "job_id" in res
     assert res["status"] in ("pending", "running")
+
+    # Use long-polling wait instead of busy-polling in a loop
+    job_id = res["job_id"]
+    st = tool_job_wait(job_id=job_id, timeout_sec=30.0)
+    assert st["success"] is True
+    assert st["result"]["status"] == "completed"
+    assert st["result"]["progress"] == 100.0
 
 
 def test_audio_merge_and_stems_merge(tmp_path, test_audio_file):

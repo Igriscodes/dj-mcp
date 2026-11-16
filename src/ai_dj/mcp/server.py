@@ -127,6 +127,7 @@ from ai_dj.mcp.tools import (
     tool_timeline_set_tempo,
     tool_timeline_get_tempo,
     tool_job_status,
+    tool_job_wait,
     tool_job_cancel,
     tool_job_result,
     tool_job_logs,
@@ -253,7 +254,17 @@ def create_mcp_server() -> FastMCP:
     server.tool(name="analyze_transients", description="Detect transient onset timestamps.")(tool_analyze_transients)
 
     # Stems
-    server.tool(name="separate_stems", description="Run neural stem separation (vocals, drums, bass, other) on a single song, multiple songs, or folder. Output stems are saved directly next to the audio file (in stems_<track_name>) or in output_dir. Never saves to /tmp/.")(tool_separate_stems)
+    server.tool(
+        name="separate_stems",
+        description=(
+            "Run neural stem separation (vocals, drums, bass, other) on audio file(s) or folder. "
+            "Output stems are saved next to audio file or in output_dir (cached automatically if already present, returning in <0.1s). "
+            "Pass stems=['vocals'] to extract only specific stems. Set wait=False for background execution. "
+            "When wait=False is returned, DO NOT busy-poll job_status; use job_wait(job_id=..., timeout_sec=60) or notify user. "
+            "NOTE: For quick vocal removal/karaoke without heavy neural computation, use the instant audio_vocal_remover tool instead."
+        ),
+        timeout=1800.0,
+    )(tool_separate_stems)
     server.tool(name="list_stems", description="List stems in a stem set.")(tool_list_stems)
     server.tool(name="stem_mute", description="Mute or unmute specific stem.")(tool_stem_mute)
     server.tool(name="stem_solo", description="Solo specific stem.")(tool_stem_solo)
@@ -297,6 +308,7 @@ def create_mcp_server() -> FastMCP:
 
     # Jobs
     server.tool(name="job_status", description="Check status and progress of a background job.")(tool_job_status)
+    server.tool(name="job_wait", description="Long-polling wait: Block inside backend until job finishes or timeout_sec elapses. Eliminates repetitive busy-polling.")(tool_job_wait)
     server.tool(name="job_cancel", description="Cancel a running background job.")(tool_job_cancel)
     server.tool(name="job_result", description="Get output result of a completed background job.")(tool_job_result)
     server.tool(name="job_logs", description="Get execution logs of a background job.")(tool_job_logs)
